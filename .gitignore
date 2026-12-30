@@ -1,0 +1,3 @@
+/target
+/packaging/aur/*
+!/packaging/aur/PKGBUILD

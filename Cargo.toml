@@ -1,0 +1,17 @@
+[package]
+name = "magintype"
+version = "0.1.0"
+edition = "2021"
+description = "A Monkeytype-like typing test for the terminal"
+license = "MIT"
+repository = "https://github.com/CarlosPalmaSantos/magintype"
+
+[dependencies]
+fastrand = "2"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3"
+
+[profile.release]
+strip = true
