@@ -129,6 +129,82 @@ struct Outcome {
     shown: Instant,
 }
 
+/// The language list, moved through like a Vim buffer.
+struct Picker {
+    all: Vec<String>,
+    filter: String,
+    /// True while the `/` search line is being typed.
+    searching: bool,
+    selected: usize,
+    /// A first `g` was pressed.
+    g: bool,
+    error: Option<String>,
+}
+
+impl Picker {
+    fn new(all: Vec<String>, current: &str) -> Self {
+        let selected = all.iter().position(|l| l == current).unwrap_or(0);
+        Picker { all, filter: String::new(), searching: false, selected, g: false, error: None }
+    }
+
+    fn matches(&self) -> Vec<&String> {
+        self.all.iter().filter(|l| l.contains(&self.filter)).collect()
+    }
+
+    fn go(&mut self, to: isize) {
+        let last = self.matches().len().saturating_sub(1);
+        self.selected = to.clamp(0, last as isize) as usize;
+    }
+
+    /// Handles a key. Returns whether the list stays open, and the language if one was chosen.
+    fn key(&mut self, code: KeyCode, ctrl: bool) -> (bool, Option<String>) {
+        let here = self.selected as isize;
+        let g = std::mem::take(&mut self.g);
+        self.error = None;
+        match code {
+            KeyCode::Down => self.go(here + 1),
+            KeyCode::Up => self.go(here - 1),
+            KeyCode::Char('n' | 'j') if ctrl => self.go(here + 1),
+            KeyCode::Char('p' | 'k') if ctrl => self.go(here - 1),
+            KeyCode::Char('d') if ctrl => self.go(here + 10),
+            KeyCode::Char('u') if ctrl && !self.searching => self.go(here - 10),
+            KeyCode::Enter if self.searching => self.searching = false,
+            KeyCode::Enter => return (false, self.matches().get(self.selected).map(|l| l.to_string())),
+            KeyCode::Esc if self.searching || !self.filter.is_empty() => {
+                self.searching = false;
+                self.filter.clear();
+                self.selected = 0;
+            }
+            KeyCode::Esc => return (false, None),
+            KeyCode::Char('u') if ctrl => {
+                self.filter.clear();
+                self.selected = 0;
+            }
+            KeyCode::Backspace if self.searching => {
+                self.filter.pop();
+                self.selected = 0;
+            }
+            KeyCode::Char(c) if self.searching && !ctrl => {
+                self.filter.push(c.to_ascii_lowercase());
+                self.selected = 0;
+            }
+            KeyCode::Char('j') => self.go(here + 1),
+            KeyCode::Char('k') => self.go(here - 1),
+            KeyCode::Char('G') => self.go(isize::MAX),
+            KeyCode::Char('g') if g => self.go(0),
+            KeyCode::Char('g') => self.g = true,
+            KeyCode::Char('/') => {
+                self.searching = true;
+                self.filter.clear();
+                self.selected = 0;
+            }
+            KeyCode::Char('q') => return (false, None),
+            _ => {}
+        }
+        (true, None)
+    }
+}
+
 pub struct App {
     settings: Settings,
     offline: bool,
@@ -141,6 +217,9 @@ pub struct App {
     outcome: Option<Outcome>,
     error: Option<String>,
     repeated: bool,
+    /// Vim's normal mode: letters are commands, not typing.
+    normal: bool,
+    picker: Option<Picker>,
 }
 
 impl App {
@@ -156,6 +235,8 @@ impl App {
             outcome: None,
             error: None,
             repeated: false,
+            normal: false,
+            picker: None,
         }
     }
 
@@ -306,46 +387,152 @@ impl App {
     fn key(&mut self, key: KeyEvent, terminal: &mut DefaultTerminal) -> std::io::Result<bool> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let idle = !self.test.started() || self.outcome.is_some();
+        if ctrl && key.code == KeyCode::Char('c') {
+            return Ok(false);
+        }
+        if let Some(picker) = &mut self.picker {
+            let (open, chosen) = picker.key(key.code, ctrl);
+            if let Some(language) = chosen {
+                self.choose_language(language, terminal)?;
+            } else if !open {
+                self.picker = None;
+            }
+            return Ok(true);
+        }
+        let result = self.outcome.is_some();
+        // Wait a second so someone still typing does not skip past the result.
+        if self.outcome.as_ref().is_some_and(|o| o.shown.elapsed().as_secs() < 1) {
+            return Ok(true);
+        }
+        let idle = !self.test.started() || result;
+        let command = self.normal || result;
         match key.code {
-            KeyCode::Char('c') if ctrl => return Ok(false),
             KeyCode::Esc => {
-                // Esc leaves a running test first, then the program.
-                if idle {
-                    return Ok(false);
+                if !idle {
+                    self.restart(terminal, false)?;
                 }
-                self.restart(terminal, false)?;
+                self.normal = true;
             }
-            KeyCode::Tab | KeyCode::Enter => self.restart(terminal, false)?,
-            KeyCode::Left | KeyCode::Right if idle => {
-                self.settings.step(key.code == KeyCode::Right);
-                self.settings.save();
-                self.restart(terminal, false)?;
+            KeyCode::Tab | KeyCode::Enter => {
+                // Leaving the result screen goes straight back to typing.
+                if result || key.code == KeyCode::Enter {
+                    self.normal = false;
+                }
+                if result || key.code == KeyCode::Tab || !idle {
+                    self.restart(terminal, false)?;
+                }
             }
-            KeyCode::Up | KeyCode::Down if idle => {
-                self.settings.step_mode(key.code == KeyCode::Down);
-                self.settings.save();
-                self.restart(terminal, false)?;
-            }
-            // Wait a second so someone still typing does not skip past the result.
-            KeyCode::Char('r')
-                if self
-                    .outcome
-                    .as_ref()
-                    .is_some_and(|o| o.shown.elapsed().as_secs() >= 1) =>
-            {
-                self.restart(terminal, true)?
-            }
+            KeyCode::Left if idle => self.change(terminal, |s| s.step(false))?,
+            KeyCode::Right if idle => self.change(terminal, |s| s.step(true))?,
+            KeyCode::Up if idle => self.change(terminal, |s| s.step_mode(false))?,
+            KeyCode::Down if idle => self.change(terminal, |s| s.step_mode(true))?,
+            KeyCode::Char(c) if command && !ctrl => match c {
+                'h' => self.change(terminal, |s| s.step(false))?,
+                'l' => self.change(terminal, |s| s.step(true))?,
+                'k' => self.change(terminal, |s| s.step_mode(false))?,
+                'j' => self.change(terminal, |s| s.step_mode(true))?,
+                'L' => {
+                    let all = data::languages(self.offline);
+                    self.picker = Some(Picker::new(all, &self.settings.language));
+                }
+                'i' | 'a' => {
+                    self.normal = false;
+                    if result {
+                        self.restart(terminal, false)?;
+                    }
+                }
+                'n' => {
+                    self.restart(terminal, false)?;
+                    self.normal = true;
+                }
+                'r' => {
+                    self.restart(terminal, true)?;
+                    self.normal = false;
+                }
+                'q' => return Ok(false),
+                _ => {}
+            },
             // Ctrl+Backspace arrives as Ctrl+H in many terminals.
-            KeyCode::Char('w' | 'h') if ctrl => self.test.backspace(true),
-            KeyCode::Backspace => self.test.backspace(ctrl || alt),
+            KeyCode::Char('w' | 'h' | 'u') if ctrl => self.test.backspace(true),
+            KeyCode::Backspace if !command => self.test.backspace(ctrl || alt),
             // AltGr can show up as Ctrl+Alt, and is needed for some layouts.
-            KeyCode::Char(c) if self.outcome.is_none() && (!ctrl || alt) => {
+            KeyCode::Char(c) if !command && (!ctrl || alt) => {
                 self.test.type_char(c, Instant::now())
             }
             _ => {}
         }
         Ok(true)
+    }
+
+    /// Changes a setting and starts over, staying in normal mode.
+    fn change(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        edit: impl FnOnce(&mut Settings),
+    ) -> std::io::Result<()> {
+        edit(&mut self.settings);
+        self.settings.save();
+        self.normal = true;
+        self.restart(terminal, false)
+    }
+
+    /// Switches language only if its words can be loaded.
+    fn choose_language(
+        &mut self,
+        language: String,
+        terminal: &mut DefaultTerminal,
+    ) -> std::io::Result<()> {
+        match data::words(&language, self.offline) {
+            Ok(words) => {
+                self.words = Some(words);
+                self.quotes = None;
+                self.picker = None;
+                self.change(terminal, |s| s.language = language)?;
+            }
+            Err(e) => {
+                if let Some(picker) = &mut self.picker {
+                    picker.error = Some(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_picker(&self, frame: &mut Frame, area: Rect, picker: &Picker) {
+        let [title, list, status] =
+            Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(2)])
+                .areas(area);
+        let center = |p: Paragraph<'static>| p.alignment(Alignment::Center);
+        frame.render_widget(center(Paragraph::new("language").style(accent())), title);
+        let matches = picker.matches();
+        let height = list.height as usize;
+        let first = picker
+            .selected
+            .saturating_sub(height / 2)
+            .min(matches.len().saturating_sub(height));
+        let rows: Vec<Line> = matches
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(height)
+            .map(|(i, name)| {
+                if i == picker.selected {
+                    Line::styled(format!("> {name} <"), accent().add_modifier(Modifier::BOLD))
+                } else {
+                    Line::raw(name.to_string())
+                }
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows).alignment(Alignment::Center), list);
+        let line = match &picker.error {
+            Some(e) => Line::styled(e.clone(), Style::new().fg(Color::Red)),
+            None if picker.searching || !picker.filter.is_empty() => {
+                Line::raw(format!("/{}  ({} found)", picker.filter, matches.len()))
+            }
+            None => Line::raw(""),
+        };
+        let p = Paragraph::new(line).alignment(Alignment::Center).wrap(Default::default());
+        frame.render_widget(p, status);
     }
 
     fn draw(&self, frame: &mut Frame) {
@@ -364,10 +551,16 @@ impl App {
             Paragraph::new(self.header()).alignment(Alignment::Center),
             top,
         );
-        let help = match (&self.outcome, self.test.started()) {
-            (Some(_), _) => "tab next · r repeat · ←→ ↑↓ settings · esc quit",
-            (None, true) => "tab/esc restart · ctrl+c quit",
-            (None, false) => "type to start · ↑↓ mode · ←→ length · tab new text · esc quit",
+        let help = if self.picker.is_some() {
+            "j/k move · gg/G ends · ^d/^u page · / search · enter pick · q back"
+        } else if self.outcome.is_some() {
+            "i next · r repeat · j/k mode · h/l length · L language · q quit"
+        } else if self.normal {
+            "NORMAL · j/k mode · h/l length · L language · i type · n new · q quit"
+        } else if self.test.started() {
+            "tab restart · esc normal mode"
+        } else {
+            "type to start · esc normal mode (hjkl, language) · tab new text"
         };
         frame.render_widget(
             Paragraph::new(help)
@@ -375,7 +568,9 @@ impl App {
                 .alignment(Alignment::Center),
             bottom,
         );
-        if let Some(e) = &self.error {
+        if let Some(picker) = &self.picker {
+            self.draw_picker(frame, body, picker);
+        } else if let Some(e) = &self.error {
             let p = Paragraph::new(e.as_str())
                 .style(Style::new().fg(Color::Red))
                 .alignment(Alignment::Center)
@@ -448,7 +643,8 @@ impl App {
         let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
         let (mut used, mut current_line) = (0, 0);
         for (i, word) in t.words.iter().enumerate() {
-            let len = word.len().max(t.typed.get(i).map_or(0, Vec::len));
+            let typed = t.typed.get(i).map_or(&[][..], Vec::as_slice);
+            let len = cells(if typed.len() > word.len() { typed } else { word });
             let line = lines.last_mut().expect("never empty");
             if !line.is_empty() && used + 1 + len > width as usize {
                 if lines.len() > current_line + 3 {
@@ -475,7 +671,7 @@ impl App {
                     x += 1;
                 }
                 if i == t.current() {
-                    cursor = Some((x + t.typed[i].len(), row));
+                    cursor = Some((x + cells(&t.typed[i]), row));
                 }
                 let word = &t.words[i];
                 let typed = t.typed.get(i).map_or(&[][..], Vec::as_slice);
@@ -493,8 +689,8 @@ impl App {
                     if wrong_word {
                         style = style.add_modifier(Modifier::UNDERLINED);
                     }
+                    x += cells(&[c]);
                     spans.push(Span::styled(c.to_string(), style));
-                    x += 1;
                 }
             }
             rows.push(Line::from(spans));
@@ -592,6 +788,11 @@ impl App {
     }
 }
 
+/// Width on screen.
+fn cells(chars: &[char]) -> usize {
+    Span::raw(chars.iter().collect::<String>()).width()
+}
+
 fn dim() -> Style {
     Style::new().fg(Color::DarkGray)
 }
@@ -656,6 +857,24 @@ mod tests {
             }
         }
         assert!(screen(&app(Mode::Quote), 80, 24).contains("one two"));
+    }
+
+    #[test]
+    fn picker_moves_and_searches_like_vim() {
+        let all = ["english", "french", "german", "spanish"].map(String::from).to_vec();
+        let mut p = Picker::new(all, "english");
+        p.key(KeyCode::Char('G'), false);
+        assert_eq!(p.selected, 3);
+        p.key(KeyCode::Char('g'), false);
+        p.key(KeyCode::Char('g'), false);
+        p.key(KeyCode::Char('j'), false);
+        assert_eq!(p.key(KeyCode::Enter, false).1.as_deref(), Some("french"));
+        for code in [KeyCode::Char('/'), KeyCode::Char('s'), KeyCode::Char('p'), KeyCode::Enter] {
+            p.key(code, false);
+        }
+        assert_eq!(p.key(KeyCode::Enter, false).1.as_deref(), Some("spanish"));
+        p.key(KeyCode::Esc, false);
+        assert!(!p.key(KeyCode::Char('q'), false).0);
     }
 
     #[test]

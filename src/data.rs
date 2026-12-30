@@ -111,14 +111,14 @@ fn parses(kind: Kind, json: &str) -> bool {
     }
 }
 
-fn download(path: &str) -> Result<String, String> {
+fn download(url: &str) -> Result<String, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(4)))
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
         .into();
     agent
-        .get(format!("{BASE}/{path}"))
+        .get(url)
         .call()
         .map_err(|e| e.to_string())?
         .body_mut()
@@ -129,7 +129,7 @@ fn download(path: &str) -> Result<String, String> {
 /// Downloads one file into the cache, replacing what is there.
 pub fn fetch(kind: Kind, language: &str) -> Result<String, String> {
     let path = remote_path(kind, language);
-    let json = download(&path)?;
+    let json = download(&format!("{BASE}/{path}"))?;
     if !parses(kind, &json) {
         return Err(format!("unexpected content in {path}"));
     }
@@ -158,6 +158,57 @@ fn load(kind: Kind, language: &str, offline: bool) -> Option<(String, Origin)> {
         }
     }
     cached.map(|j| (j, Origin::Cache))
+}
+
+const LIST_URL: &str =
+    "https://api.github.com/repos/monkeytypegame/monkeytype/contents/frontend/static/languages";
+
+/// Language names from GitHub's listing of the word list folder.
+fn parse_list(json: &str) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Entry {
+        name: String,
+    }
+    serde_json::from_str::<Vec<Entry>>(json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| e.name.strip_suffix(".json").map(String::from))
+        .filter(|name| valid_language(name) && !name.starts_with('_'))
+        .collect()
+}
+
+/// Every language that can be picked: what is already here, plus Monkeytype's list when known.
+pub fn languages(offline: bool) -> Vec<String> {
+    let cache = dir("XDG_CACHE_HOME", ".cache");
+    let file = cache.join("language-list.json");
+    let fresh = fs::metadata(&file)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < MAX_AGE));
+    let mut list = fs::read_to_string(&file).map(|j| parse_list(&j)).unwrap_or_default();
+    if !offline && !(fresh && !list.is_empty()) {
+        if let Ok(json) = download(LIST_URL) {
+            let downloaded = parse_list(&json);
+            if !downloaded.is_empty() {
+                let _ = fs::create_dir_all(&cache).and_then(|_| fs::write(&file, &json));
+                list = downloaded;
+            }
+        }
+    }
+    // Offline, only offer what can actually be loaded.
+    let mut local: Vec<String> = fs::read_dir(cache.join("languages"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".json").map(String::from))
+        .collect();
+    local.extend(["english".into(), "spanish".into()]);
+    if offline {
+        list = local;
+    } else {
+        list.extend(local);
+    }
+    list.sort();
+    list.dedup();
+    list
 }
 
 fn split(list: &str) -> Vec<String> {
@@ -194,7 +245,7 @@ pub fn quotes(language: &str, offline: bool) -> Result<(Vec<Quote>, Origin), Str
         return Ok((quotes, Origin::BuiltIn));
     }
     Err(format!(
-        "no quotes for '{language}': connect once, or run `magintype download {language}`"
+        "no quotes for '{language}': Monkeytype may have none, or they are not downloaded yet"
     ))
 }
 
@@ -234,6 +285,12 @@ mod tests {
             remote_path(Kind::Words, "english_1k"),
             "languages/english_1k.json"
         );
+    }
+
+    #[test]
+    fn language_list_keeps_usable_names() {
+        let json = r#"[{"name":"french.json"},{"name":"_list.json"},{"name":"code_c++.json"},{"name":"x.ts"}]"#;
+        assert_eq!(parse_list(json), ["french"]);
     }
 
     #[test]

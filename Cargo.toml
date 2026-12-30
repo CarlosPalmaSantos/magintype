@@ -1,6 +1,6 @@
 [package]
 name = "magintype"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A Monkeytype-like typing test for the terminal"
 license = "MIT"

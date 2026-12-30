@@ -14,7 +14,7 @@ From source:
 
 ## Use
 
-    magintype                      # settings last picked with the arrows (first: time 30, english)
+    magintype                      # settings last picked in the program (first: time 30, english)
     magintype -t 60                # 60 seconds
     magintype -w 25 -l spanish     # 25 Spanish words
     magintype -q short             # a short quote
@@ -22,14 +22,23 @@ From source:
     magintype download english spanish
     magintype history              # personal bests
 
+Vim style. You start ready to type; `Esc` enters normal mode.
+
 | Key | Action |
 | --- | --- |
-| Up / Down | change mode (before typing) |
-| Left / Right | change length (before typing) |
+| Esc | normal mode (also stops the running test) |
+| i, a, Enter | back to typing |
+| j / k | change mode |
+| h / l | change length |
+| L | choose language |
+| n | new text |
+| r | repeat the same text (result screen) |
+| q, :q | quit |
 | Tab | new test |
-| r | repeat the same text (on the result screen) |
-| Ctrl+W, Ctrl+Backspace | delete word |
-| Esc | restart, or quit when idle |
+| Ctrl+W, Ctrl+U | delete word |
+
+In the language list: `j`/`k`, `gg`/`G`, `Ctrl+D`/`Ctrl+U`, `/` to search, `Enter` to pick,
+`q` to go back. The result screen takes the normal mode keys directly. Arrows work too.
 
 Colours are your terminal's own.
 

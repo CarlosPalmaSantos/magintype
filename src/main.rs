@@ -23,8 +23,8 @@ Options:
   -h, --help
   -V, --version
 
-In the program: up/down change mode, left/right change length,
-tab starts a new test, esc quits.";
+In the program: esc enters normal mode, then j/k mode, h/l length,
+L language, i type, q quit. Tab starts a new test.";
 
 fn number(value: Option<&String>, max: usize, flag: &str) -> Result<usize, String> {
     value
